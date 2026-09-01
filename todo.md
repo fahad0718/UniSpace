@@ -1,0 +1,23 @@
+# Project TODO
+
+- [x] Establish the UniSpace architecture and document scaffold deviations from the requested stack where applicable
+- [x] Implement campus, building, floor, room, facility, faculty, cabin, service, course, section, student, timetable, and report data models
+- [ ] Implement role-aware authentication and authorization for students, faculty, and administrators
+- [ ] Implement timetable import, normalization, validation, and versioning
+- [x] Implement scheduled availability and confidence-aware occupancy logic
+- [x] Implement room finder with duration, capacity, building, facilities, and ranking filters
+- [x] Implement faculty finder, schedules, availability, meeting windows, and cabin locations
+- [x] Implement personal timetable and next-class calculation
+- [x] Implement DSR and academic-service directory search
+- [x] Implement smart search across campus resources
+- [x] Implement conflict reporting and administrative review workflows
+- [x] Implement student, faculty, and administrator dashboard interfaces
+- [ ] Seed realistic campus and timetable data without fabricated reviews or testimonials
+- [x] Add Vitest coverage for core calculations, validation, and protected workflows
+- [x] Run type checks, tests, and visual verification; save a stable checkpoint
+- [x] Add an explicit prototype mode that keeps the app usable when the database or session backend is unavailable
+- [x] Add visible prototype-mode and timetable-confidence cues to the interface
+- [x] Verify the main prototype flows in the running preview and capture a stable checkpoint when synchronization is available
+- [ ] Interactively verify navigation, room filters, faculty/services search, timetable view, and unauthenticated report capture
+- [ ] Retry stable checkpoint save and confirm the saved version identifier after project synchronization is restored
+- [ ] Create a teacher-ready downloadable ZIP with source, documentation, tests, and setup instructions
