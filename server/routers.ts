@@ -1,9 +1,18 @@
+import { eq, and, desc } from "drizzle-orm";
 import { COOKIE_NAME } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, protectedProcedure, router } from "./_core/trpc";
 import { z } from "zod";
 import { scheduledStatus } from "./availability";
+import { getDb } from "./db";
+import {
+  buildings,
+  classrooms,
+  floors,
+  classSchedules,
+  timetableVersions,
+} from "../drizzle/schema";
 
 const now = new Date();
 const weekday = now.getDay() || 7;
@@ -35,6 +44,21 @@ const campus = {
   ],
 };
 
+function hasFacility(facilitiesText: string, requestedFacility?: string) {
+  if (!requestedFacility) return true;
+
+  const requested = requestedFacility.toLowerCase();
+  const facilities = facilitiesText
+    .split(",")
+    .map(item => item.trim().toLowerCase());
+
+  if (requested === "computers") {
+    return facilities.some(item => item.includes("computer"));
+  }
+
+  return facilities.some(item => item.includes(requested));
+}
+
 export const appRouter = router({
   system: systemRouter,
   auth: router({
@@ -54,15 +78,120 @@ export const appRouter = router({
       services: campus.services.length,
       confidence: "Scheduled timetable",
     })),
-    buildings: publicProcedure.query(() => campus.buildings),
-    rooms: publicProcedure.input(z.object({ duration: z.number().min(30).max(240).default(60), capacity: z.number().min(1).default(1), building: z.string().optional(), facility: z.string().optional() }).optional()).query(({ input }) => {
-      const duration = input?.duration ?? 60;
-      const requestedStart = currentMinutes < 480 ? 480 : currentMinutes;
-      return campus.rooms.filter(room => room.capacity >= (input?.capacity ?? 1)).filter(room => !input?.building || room.building === input.building).filter(room => !input?.facility || room.facilities.some(f => f.toLowerCase().includes(input.facility!.toLowerCase()))).map(room => {
-        const availability = scheduledStatus(room.today, requestedStart, duration);
-        return { ...room, ...availability, recommendationScore: (room.capacity - (input?.capacity ?? 1)) < 12 ? 96 : 82 };
-      }).sort((a, b) => b.recommendationScore - a.recommendationScore);
+
+    buildings: publicProcedure.query(async () => {
+      const db = await getDb();
+
+      if (!db) {
+        return campus.buildings;
+      }
+
+      return db.select().from(buildings);
     }),
+
+    rooms: publicProcedure
+      .input(
+        z.object({
+          duration: z.number().min(30).max(240).default(60),
+          capacity: z.number().min(1).default(1),
+          building: z.string().optional(),
+          facility: z.string().optional(),
+        }).optional()
+      )
+      .query(async ({ input }) => {
+        const duration = input?.duration ?? 60;
+        const requestedCapacity = input?.capacity ?? 1;
+        const requestedStart = currentMinutes < 480 ? 480 : currentMinutes;
+        const db = await getDb();
+
+        if (!db) {
+          return campus.rooms
+            .filter(room => room.capacity >= requestedCapacity)
+            .filter(room => !input?.building || room.building === input.building)
+            .filter(room => !input?.facility || room.facilities.some(f => f.toLowerCase().includes(input.facility!.toLowerCase())))
+            .map(room => {
+              const availability = scheduledStatus(room.today, requestedStart, duration);
+              return {
+                ...room,
+                ...availability,
+                recommendationScore: room.capacity - requestedCapacity < 12 ? 96 : 82,
+              };
+            })
+            .sort((a, b) => b.recommendationScore - a.recommendationScore);
+        }
+
+        const [roomRows, buildingRows, floorRows, versionRows] = await Promise.all([
+          db.select().from(classrooms),
+          db.select().from(buildings),
+          db.select().from(floors),
+          db
+            .select()
+            .from(timetableVersions)
+            .where(eq(timetableVersions.status, "published"))
+            .orderBy(desc(timetableVersions.publishedAt), desc(timetableVersions.importedAt), desc(timetableVersions.id))
+            .limit(1),
+        ]);
+
+        const buildingMap = new Map(
+          buildingRows.map(building => [building.id, building.name])
+        );
+        const floorMap = new Map(
+          floorRows.map(floor => [floor.id, floor.label])
+        );
+
+        const publishedVersion = versionRows[0];
+        const scheduleRows = publishedVersion
+          ? await db
+              .select()
+              .from(classSchedules)
+              .where(
+                and(
+                  eq(classSchedules.versionId, publishedVersion.id),
+                  eq(classSchedules.dayOfWeek, weekday),
+                  eq(classSchedules.status, "scheduled")
+                )
+              )
+          : [];
+
+        const schedulesByRoom = new Map<number, Array<{ start: string; end: string }>>();
+
+        for (const schedule of scheduleRows) {
+          const existing = schedulesByRoom.get(schedule.classroomId) ?? [];
+          existing.push({
+            start: String(schedule.startTime),
+            end: String(schedule.endTime),
+          });
+          schedulesByRoom.set(schedule.classroomId, existing);
+        }
+
+        return roomRows
+          .filter(room => room.capacity >= requestedCapacity)
+          .filter(room => !input?.building || buildingMap.get(room.buildingId) === input.building)
+          .filter(room => hasFacility(room.facilities, input?.facility))
+          .map(room => {
+            const slots = schedulesByRoom.get(room.id) ?? [];
+            const availability = scheduledStatus(slots, requestedStart, duration);
+
+            const facilitiesList = room.facilities
+              ? room.facilities.split(",").map(item => item.trim()).filter(Boolean)
+              : [];
+
+            return {
+              id: room.id,
+              roomCode: room.roomCode,
+              name: room.roomNumber,
+              building: buildingMap.get(room.buildingId) ?? "Unknown building",
+              floor: floorMap.get(room.floorId) ?? "Unknown floor",
+              capacity: room.capacity,
+              facilities: facilitiesList,
+              notes: room.notes,
+              ...availability,
+              recommendationScore: room.capacity - requestedCapacity < 12 ? 96 : 82,
+            };
+          })
+          .sort((a, b) => b.recommendationScore - a.recommendationScore);
+      }),
+
     faculty: publicProcedure.input(z.object({ query: z.string().optional() }).optional()).query(({ input }) => campus.faculty.filter(person => !input?.query || `${person.name} ${person.department} ${person.code}`.toLowerCase().includes(input.query!.toLowerCase()))),
     services: publicProcedure.input(z.object({ query: z.string().optional() }).optional()).query(({ input }) => campus.services.filter(service => !input?.query || `${service.name} ${service.type} ${service.description}`.toLowerCase().includes(input.query!.toLowerCase()))),
     mySchedule: protectedProcedure.query(({ ctx }) => ({ user: ctx.user, day: "Today", classes: [
