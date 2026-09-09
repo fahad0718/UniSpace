@@ -2,47 +2,34 @@ import { eq, and, desc } from "drizzle-orm";
 import { COOKIE_NAME } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
-import { publicProcedure, protectedProcedure, router } from "./_core/trpc";
+import { adminProcedure, publicProcedure, protectedProcedure, router } from "./_core/trpc";
 import { z } from "zod";
 import { scheduledStatus } from "./availability";
 import { getDb } from "./db";
 import {
+  academicServices,
   buildings,
-  classrooms,
-  floors,
+  cabins,
   classSchedules,
+  classrooms,
+  courses,
+  departments,
+  faculty,
+  facultySchedules,
+  floors,
+  reports,
+  students,
   timetableVersions,
 } from "../drizzle/schema";
 
-const now = new Date();
-const weekday = now.getDay() || 7;
-const currentMinutes = now.getHours() * 60 + now.getMinutes();
-
-const campus = {
-  buildings: [
-    { id: 1, code: "NORTH", name: "North Academic Block", location: "Central quad · Gate 2", floors: 4, rooms: 24 },
-    { id: 2, code: "TECH", name: "Technology Centre", location: "Innovation avenue · Gate 3", floors: 3, rooms: 18 },
-    { id: 3, code: "LIB", name: "Learning Commons", location: "Library lane · Main gate", floors: 5, rooms: 12 },
-  ],
-  rooms: [
-    { id: 1, roomCode: "N-204", name: "Room 204", building: "North Academic Block", floor: "2nd floor", capacity: 42, facilities: ["Projector", "Whiteboard", "Air conditioning"], today: [{ start: "09:00", end: "10:00", course: "CS210" }, { start: "13:00", end: "14:00", course: "MA201" }] },
-    { id: 2, roomCode: "N-310", name: "Room 310", building: "North Academic Block", floor: "3rd floor", capacity: 64, facilities: ["Projector", "Whiteboard", "Recording"], today: [{ start: "10:00", end: "12:00", course: "EC301" }] },
-    { id: 3, roomCode: "T-118", name: "Studio 118", building: "Technology Centre", floor: "1st floor", capacity: 30, facilities: ["Projector", "Computers", "Video conferencing"], today: [{ start: "11:00", end: "12:00", course: "CS315" }] },
-    { id: 4, roomCode: "T-202", name: "Lab 202", building: "Technology Centre", floor: "2nd floor", capacity: 48, facilities: ["Computers", "Projector", "Whiteboard"], today: [{ start: "09:00", end: "11:00", course: "CS220" }] },
-    { id: 5, roomCode: "L-401", name: "Seminar 401", building: "Learning Commons", floor: "4th floor", capacity: 80, facilities: ["Projector", "Whiteboard", "Lecture capture"], today: [{ start: "14:00", end: "16:00", course: "HU110" }] },
-    { id: 6, roomCode: "L-205", name: "Quiet Room 205", building: "Learning Commons", floor: "2nd floor", capacity: 18, facilities: ["Whiteboard", "Power outlets"], today: [] },
-  ],
-  faculty: [
-    { id: 1, name: "Dr. Ananya Rao", code: "FAC-104", department: "Computer Science", cabin: "N-412", status: "Teaching now", next: "CS315 · T-118 · 11:00–12:00", expertise: "Distributed systems, algorithms" },
-    { id: 2, name: "Prof. Vikram Shah", code: "FAC-118", department: "Mathematics", cabin: "N-308", status: "Likely available", next: "Office hour · N-308 · 15:00–16:00", expertise: "Applied mathematics, statistics" },
-    { id: 3, name: "Dr. Meera Iyer", code: "FAC-076", department: "Electronics", cabin: "T-306", status: "In a meeting", next: "EC301 · N-310 · 10:00–12:00", expertise: "Embedded systems, robotics" },
-  ],
-  services: [
-    { id: 1, name: "Department Student Relations (DSR)", type: "Student support", description: "Academic records, letters, enrolment, and student queries.", location: "North Academic Block · Ground floor · N-G12", hours: "09:00–17:00" },
-    { id: 2, name: "Central Library Help Desk", type: "Learning support", description: "Research support, borrowing, and study-space assistance.", location: "Learning Commons · Ground floor · L-G01", hours: "08:00–20:00" },
-    { id: 3, name: "IT Service Desk", type: "Technology support", description: "Accounts, Wi-Fi, classroom technology, and device support.", location: "Technology Centre · Ground floor · T-G05", hours: "09:00–18:00" },
-  ],
-};
+function getClockState() {
+  const now = new Date();
+  return {
+    now,
+    weekday: now.getDay() || 7,
+    currentMinutes: now.getHours() * 60 + now.getMinutes(),
+  };
+}
 
 function hasFacility(facilitiesText: string, requestedFacility?: string) {
   if (!requestedFacility) return true;
@@ -54,6 +41,14 @@ function hasFacility(facilitiesText: string, requestedFacility?: string) {
 
   if (requested === "computers") {
     return facilities.some(item => item.includes("computer"));
+  }
+
+  if (requested === "projector") {
+    return facilities.some(item => item.includes("projector"));
+  }
+
+  if (requested === "whiteboard") {
+    return facilities.some(item => item.includes("whiteboard"));
   }
 
   return facilities.some(item => item.includes(requested));
@@ -69,98 +64,151 @@ export const appRouter = router({
       return { success: true } as const;
     }),
   }),
+
   campus: router({
-    summary: publicProcedure.query(() => ({
-      today: now.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" }),
-      scheduledRooms: campus.rooms.length,
-      scheduledFree: campus.rooms.filter(room => !room.today.some(slot => slot.start <= `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}` && slot.end > `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`)).length,
-      facultyTracked: campus.faculty.length,
-      services: campus.services.length,
-      confidence: "Scheduled timetable",
-    })),
+    summary: publicProcedure.query(async () => {
+      const db = await getDb();
+      const { now, weekday, currentMinutes } = getClockState();
+
+      if (!db) {
+        return {
+          today: now.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" }),
+          scheduledRooms: 0,
+          scheduledFree: 0,
+          facultyTracked: 0,
+          services: 0,
+          confidence: "Database unavailable",
+        };
+      }
+
+      const [roomRows, facultyRows, serviceRows, versionRows] = await Promise.all([
+        db.select().from(classrooms),
+        db.select().from(faculty),
+        db.select().from(academicServices),
+        db.select().from(timetableVersions)
+          .where(eq(timetableVersions.status, "published"))
+          .orderBy(desc(timetableVersions.publishedAt), desc(timetableVersions.importedAt), desc(timetableVersions.id))
+          .limit(1),
+      ]);
+
+      let scheduledFree = 0;
+      if (versionRows[0]) {
+        const rows = await db.select().from(classSchedules).where(
+          and(
+            eq(classSchedules.versionId, versionRows[0].id),
+            eq(classSchedules.dayOfWeek, weekday),
+            eq(classSchedules.status, "scheduled"),
+          ),
+        );
+        const occupiedRooms = new Set(
+          rows
+            .filter(row => {
+              const start = String(row.startTime).slice(0, 5).split(":").map(Number);
+              const end = String(row.endTime).slice(0, 5).split(":").map(Number);
+              const startMin = start[0] * 60 + start[1];
+              const endMin = end[0] * 60 + end[1];
+              return startMin < currentMinutes + 1 && endMin > currentMinutes;
+            })
+            .map(row => row.classroomId),
+        );
+        scheduledFree = Math.max(roomRows.length - occupiedRooms.size, 0);
+      }
+
+      return {
+        today: now.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" }),
+        scheduledRooms: roomRows.length,
+        scheduledFree,
+        facultyTracked: facultyRows.length,
+        services: serviceRows.length,
+        confidence: versionRows[0] ? "Scheduled timetable" : "Timetable unavailable",
+      };
+    }),
 
     buildings: publicProcedure.query(async () => {
       const db = await getDb();
+      if (!db) return [];
 
-      if (!db) {
-        return campus.buildings;
-      }
+      const [buildingRows, floorRows, roomRows] = await Promise.all([
+        db.select().from(buildings),
+        db.select().from(floors),
+        db.select().from(classrooms),
+      ]);
 
-      return db.select().from(buildings);
+      return buildingRows.map(building => ({
+        id: building.id,
+        code: building.code,
+        name: building.name,
+        location: building.location,
+        latitude: building.latitude,
+        longitude: building.longitude,
+        floors: floorRows.filter(floor => floor.buildingId === building.id).length,
+        rooms: roomRows.filter(room => room.buildingId === building.id).length,
+      }));
     }),
 
     rooms: publicProcedure
-      .input(
-        z.object({
-          duration: z.number().min(30).max(240).default(60),
-          capacity: z.number().min(1).default(1),
-          building: z.string().optional(),
-          facility: z.string().optional(),
-        }).optional()
-      )
+      .input(z.object({
+        duration: z.number().min(30).max(240).default(60),
+        capacity: z.number().min(1).default(1),
+        building: z.string().optional(),
+        facility: z.string().optional(),
+      }).optional())
       .query(async ({ input }) => {
         const duration = input?.duration ?? 60;
         const requestedCapacity = input?.capacity ?? 1;
-        const requestedStart = currentMinutes < 480 ? 480 : currentMinutes;
+        const { weekday, currentMinutes } = getClockState();
+        const requestedStart = Math.max(currentMinutes, 480);
         const db = await getDb();
 
-        if (!db) {
-          return campus.rooms
-            .filter(room => room.capacity >= requestedCapacity)
-            .filter(room => !input?.building || room.building === input.building)
-            .filter(room => !input?.facility || room.facilities.some(f => f.toLowerCase().includes(input.facility!.toLowerCase())))
-            .map(room => {
-              const availability = scheduledStatus(room.today, requestedStart, duration);
-              return {
-                ...room,
-                ...availability,
-                recommendationScore: room.capacity - requestedCapacity < 12 ? 96 : 82,
-              };
-            })
-            .sort((a, b) => b.recommendationScore - a.recommendationScore);
-        }
+        if (!db) return [];
 
         const [roomRows, buildingRows, floorRows, versionRows] = await Promise.all([
           db.select().from(classrooms),
           db.select().from(buildings),
           db.select().from(floors),
-          db
-            .select()
-            .from(timetableVersions)
+          db.select().from(timetableVersions)
             .where(eq(timetableVersions.status, "published"))
             .orderBy(desc(timetableVersions.publishedAt), desc(timetableVersions.importedAt), desc(timetableVersions.id))
             .limit(1),
         ]);
 
-        const buildingMap = new Map(
-          buildingRows.map(building => [building.id, building.name])
-        );
-        const floorMap = new Map(
-          floorRows.map(floor => [floor.id, floor.label])
-        );
-
+        const buildingMap = new Map(buildingRows.map(building => [building.id, building.name]));
+        const floorMap = new Map(floorRows.map(floor => [floor.id, floor.label]));
         const publishedVersion = versionRows[0];
-        const scheduleRows = publishedVersion
-          ? await db
-              .select()
-              .from(classSchedules)
-              .where(
-                and(
-                  eq(classSchedules.versionId, publishedVersion.id),
-                  eq(classSchedules.dayOfWeek, weekday),
-                  eq(classSchedules.status, "scheduled")
-                )
-              )
-          : [];
+
+        if (!publishedVersion) {
+          return roomRows
+            .filter(room => room.capacity >= requestedCapacity)
+            .filter(room => !input?.building || buildingMap.get(room.buildingId) === input.building)
+            .filter(room => hasFacility(room.facilities, input?.facility))
+            .map(room => ({
+              id: room.id,
+              roomCode: room.roomCode,
+              name: room.roomNumber,
+              building: buildingMap.get(room.buildingId) ?? "Unknown building",
+              floor: floorMap.get(room.floorId) ?? "Unknown floor",
+              capacity: room.capacity,
+              facilities: room.facilities.split(",").map(item => item.trim()).filter(Boolean),
+              notes: room.notes,
+              status: "Timetable unavailable" as const,
+              nextAvailable: "Unknown",
+              confidence: "Timetable unavailable" as const,
+              recommendationScore: 0,
+            }));
+        }
+
+        const scheduleRows = await db.select().from(classSchedules).where(
+          and(
+            eq(classSchedules.versionId, publishedVersion.id),
+            eq(classSchedules.dayOfWeek, weekday),
+            eq(classSchedules.status, "scheduled"),
+          ),
+        );
 
         const schedulesByRoom = new Map<number, Array<{ start: string; end: string }>>();
-
         for (const schedule of scheduleRows) {
           const existing = schedulesByRoom.get(schedule.classroomId) ?? [];
-          existing.push({
-            start: String(schedule.startTime),
-            end: String(schedule.endTime),
-          });
+          existing.push({ start: String(schedule.startTime), end: String(schedule.endTime) });
           schedulesByRoom.set(schedule.classroomId, existing);
         }
 
@@ -171,11 +219,6 @@ export const appRouter = router({
           .map(room => {
             const slots = schedulesByRoom.get(room.id) ?? [];
             const availability = scheduledStatus(slots, requestedStart, duration);
-
-            const facilitiesList = room.facilities
-              ? room.facilities.split(",").map(item => item.trim()).filter(Boolean)
-              : [];
-
             return {
               id: room.id,
               roomCode: room.roomCode,
@@ -183,30 +226,232 @@ export const appRouter = router({
               building: buildingMap.get(room.buildingId) ?? "Unknown building",
               floor: floorMap.get(room.floorId) ?? "Unknown floor",
               capacity: room.capacity,
-              facilities: facilitiesList,
+              facilities: room.facilities.split(",").map(item => item.trim()).filter(Boolean),
               notes: room.notes,
               ...availability,
-              recommendationScore: room.capacity - requestedCapacity < 12 ? 96 : 82,
+              recommendationScore: Math.max(0, 100 - Math.max(room.capacity - requestedCapacity, 0)),
             };
           })
           .sort((a, b) => b.recommendationScore - a.recommendationScore);
       }),
 
-    faculty: publicProcedure.input(z.object({ query: z.string().optional() }).optional()).query(({ input }) => campus.faculty.filter(person => !input?.query || `${person.name} ${person.department} ${person.code}`.toLowerCase().includes(input.query!.toLowerCase()))),
-    services: publicProcedure.input(z.object({ query: z.string().optional() }).optional()).query(({ input }) => campus.services.filter(service => !input?.query || `${service.name} ${service.type} ${service.description}`.toLowerCase().includes(input.query!.toLowerCase()))),
-    mySchedule: protectedProcedure.query(({ ctx }) => ({ user: ctx.user, day: "Today", classes: [
-      { time: "09:00–10:00", code: "CS210", name: "Data Structures", room: "N-204", building: "North Academic Block", faculty: "Dr. Ananya Rao", status: "Completed" },
-      { time: "11:00–12:00", code: "CS315", name: "Distributed Systems", room: "T-118", building: "Technology Centre", faculty: "Dr. Ananya Rao", status: "Next class" },
-      { time: "13:00–14:00", code: "MA201", name: "Probability & Statistics", room: "N-204", building: "North Academic Block", faculty: "Prof. Vikram Shah", status: "Upcoming" },
-    ] })),
-    search: publicProcedure.input(z.object({ query: z.string().min(1) })).query(({ input }) => {
-      const q = input.query.toLowerCase();
-      return { rooms: campus.rooms.filter(x => `${x.roomCode} ${x.name} ${x.building} ${x.facilities.join(" ")}`.toLowerCase().includes(q)), faculty: campus.faculty.filter(x => `${x.name} ${x.department} ${x.code}`.toLowerCase().includes(q)), services: campus.services.filter(x => `${x.name} ${x.type} ${x.description}`.toLowerCase().includes(q)) };
+    faculty: publicProcedure
+      .input(z.object({ query: z.string().optional() }).optional())
+      .query(async ({ input }) => {
+        const db = await getDb();
+        if (!db) return [];
+
+        const { weekday, currentMinutes } = getClockState();
+        const [facultyRows, departmentRows, cabinRows, buildingRows, floorRows, scheduleRows, versionRows] = await Promise.all([
+          db.select().from(faculty),
+          db.select().from(departments),
+          db.select().from(cabins),
+          db.select().from(buildings),
+          db.select().from(floors),
+          db.select().from(facultySchedules),
+          db.select().from(timetableVersions)
+            .where(eq(timetableVersions.status, "published"))
+            .orderBy(desc(timetableVersions.publishedAt), desc(timetableVersions.importedAt), desc(timetableVersions.id))
+            .limit(1),
+        ]);
+
+        const departmentMap = new Map(departmentRows.map(row => [row.id, row.name]));
+        const cabinMap = new Map(cabinRows.map(row => [row.id, row]));
+        const buildingMap = new Map(buildingRows.map(row => [row.id, row.name]));
+        const floorMap = new Map(floorRows.map(row => [row.id, row.label]));
+        const publishedId = versionRows[0]?.id;
+        const todaySchedules = scheduleRows.filter(row => row.dayOfWeek === weekday && (!publishedId || row.versionId === publishedId));
+        const q = input?.query?.toLowerCase();
+
+        return facultyRows
+          .map(person => {
+            const cabin = person.cabinId ? cabinMap.get(person.cabinId) : undefined;
+            const cabinLocation = cabin
+              ? `${buildingMap.get(cabin.buildingId) ?? "Unknown building"} · ${floorMap.get(cabin.floorId) ?? "Unknown floor"} · ${cabin.cabinNumber}`
+              : "Cabin not assigned";
+            const own = todaySchedules.filter(row => row.facultyId === person.id).sort((a, b) => String(a.startTime).localeCompare(String(b.startTime)));
+            const current = own.find(row => {
+              const start = String(row.startTime).slice(0, 5).split(":").map(Number);
+              const end = String(row.endTime).slice(0, 5).split(":").map(Number);
+              const s = start[0] * 60 + start[1];
+              const e = end[0] * 60 + end[1];
+              return s <= currentMinutes && e > currentMinutes;
+            });
+            const next = own.find(row => {
+              const start = String(row.startTime).slice(0, 5).split(":").map(Number);
+              return start[0] * 60 + start[1] > currentMinutes;
+            });
+            const nextText = next
+              ? `${next.activity} · ${String(next.startTime).slice(0, 5)}–${String(next.endTime).slice(0, 5)}`
+              : "No more scheduled activity today";
+
+            return {
+              id: person.id,
+              name: person.name,
+              code: person.facultyCode,
+              department: departmentMap.get(person.departmentId) ?? "Unknown department",
+              cabin: cabin?.cabinNumber ?? "Not assigned",
+              cabinLocation,
+              status: current ? "Teaching now" : "Likely available",
+              next: nextText,
+              expertise: person.expertise ?? "",
+            };
+          })
+          .filter(person => !q || `${person.name} ${person.department} ${person.code} ${person.expertise}`.toLowerCase().includes(q));
+      }),
+
+    services: publicProcedure
+      .input(z.object({ query: z.string().optional() }).optional())
+      .query(async ({ input }) => {
+        const db = await getDb();
+        if (!db) return [];
+
+        const [serviceRows, buildingRows, floorRows] = await Promise.all([
+          db.select().from(academicServices),
+          db.select().from(buildings),
+          db.select().from(floors),
+        ]);
+        const buildingMap = new Map(buildingRows.map(row => [row.id, row.name]));
+        const floorMap = new Map(floorRows.map(row => [row.id, row.label]));
+        const q = input?.query?.toLowerCase();
+
+        return serviceRows
+          .map(service => ({
+            id: service.id,
+            name: service.name,
+            type: "Academic service",
+            description: service.description,
+            location: `${buildingMap.get(service.buildingId) ?? "Unknown building"} · ${floorMap.get(service.floorId) ?? "Unknown floor"} · ${service.room}`,
+            hours: service.hours,
+          }))
+          .filter(service => !q || `${service.name} ${service.type} ${service.description} ${service.location}`.toLowerCase().includes(q));
+      }),
+
+    mySchedule: protectedProcedure.query(async ({ ctx }) => {
+      const db = await getDb();
+      if (!db) return { user: ctx.user, day: "Today", classes: [] };
+
+      const studentCode = ctx.user.studentId;
+      const facultyCode = ctx.user.facultyId;
+      const { weekday, currentMinutes } = getClockState();
+      const versionRows = await db.select().from(timetableVersions)
+        .where(eq(timetableVersions.status, "published"))
+        .orderBy(desc(timetableVersions.publishedAt), desc(timetableVersions.importedAt), desc(timetableVersions.id))
+        .limit(1);
+      if (!versionRows[0]) return { user: ctx.user, day: "Today", classes: [] };
+
+      const [studentRows, facultyRows, scheduleRows, courseRows, roomRows, buildingRows] = await Promise.all([
+        studentCode ? db.select().from(students).where(eq(students.studentCode, studentCode)).limit(1) : Promise.resolve([]),
+        facultyCode ? db.select().from(faculty).where(eq(faculty.facultyCode, facultyCode)).limit(1) : Promise.resolve([]),
+        db.select().from(classSchedules).where(and(eq(classSchedules.versionId, versionRows[0].id), eq(classSchedules.dayOfWeek, weekday), eq(classSchedules.status, "scheduled"))),
+        db.select().from(courses),
+        db.select().from(classrooms),
+        db.select().from(buildings),
+      ]);
+
+      const student = studentRows[0];
+      const facultyMember = facultyRows[0];
+      const relevant = student
+        ? scheduleRows.filter(row => row.section === student.section)
+        : facultyMember
+          ? scheduleRows.filter(row => row.facultyId === facultyMember.id)
+          : [];
+      const courseMap = new Map(courseRows.map(row => [row.id, row]));
+      const roomMap = new Map(roomRows.map(row => [row.id, row]));
+      const buildingMap = new Map(buildingRows.map(row => [row.id, row.name]));
+
+      return {
+        user: ctx.user,
+        day: "Today",
+        classes: relevant.sort((a, b) => String(a.startTime).localeCompare(String(b.startTime))).map(row => {
+          const course = courseMap.get(row.courseId);
+          const room = roomMap.get(row.classroomId);
+          const start = String(row.startTime).slice(0, 5);
+          const end = String(row.endTime).slice(0, 5);
+          const startMin = Number(start.slice(0, 2)) * 60 + Number(start.slice(3));
+          const endMin = Number(end.slice(0, 2)) * 60 + Number(end.slice(3));
+          return {
+            time: `${start}–${end}`,
+            code: course?.code ?? "Unknown",
+            name: course?.name ?? "Unknown course",
+            room: room?.roomCode ?? "Unknown",
+            building: room ? buildingMap.get(room.buildingId) ?? "Unknown building" : "Unknown building",
+            faculty: facultyRows.find(f => f.id === row.facultyId)?.name ?? "",
+            status: endMin <= currentMinutes ? "Completed" : startMin <= currentMinutes ? "Next class" : "Upcoming",
+          };
+        }),
+      };
     }),
-    report: protectedProcedure.input(z.object({ classroom: z.string().optional(), description: z.string().min(8), category: z.enum(["occupancy", "timetable", "location", "other"]) })).mutation(({ input }) => ({ id: `R-${Date.now().toString().slice(-6)}`, status: "open", ...input, message: "Report received for administrator review." })),
+
+    search: publicProcedure.input(z.object({ query: z.string().min(1) })).query(async ({ input }) => {
+      const db = await getDb();
+      if (!db) return { rooms: [], faculty: [], services: [] };
+      const q = input.query.toLowerCase();
+      const [roomRows, buildingRows, facultyRows, departmentRows, serviceRows] = await Promise.all([
+        db.select().from(classrooms),
+        db.select().from(buildings),
+        db.select().from(faculty),
+        db.select().from(departments),
+        db.select().from(academicServices),
+      ]);
+      const buildingMap = new Map(buildingRows.map(row => [row.id, row.name]));
+      const departmentMap = new Map(departmentRows.map(row => [row.id, row.name]));
+      return {
+        rooms: roomRows.filter(room => `${room.roomCode} ${room.roomNumber} ${buildingMap.get(room.buildingId) ?? ""} ${room.facilities}`.toLowerCase().includes(q)),
+        faculty: facultyRows.filter(person => `${person.name} ${person.facultyCode} ${departmentMap.get(person.departmentId) ?? ""} ${person.expertise ?? ""}`.toLowerCase().includes(q)),
+        services: serviceRows.filter(service => `${service.name} ${service.description}`.toLowerCase().includes(q)),
+      };
+    }),
+
+    report: protectedProcedure
+      .input(z.object({ classroom: z.string().optional(), description: z.string().min(8), category: z.enum(["occupancy", "timetable", "location", "other"]) }))
+      .mutation(async ({ ctx, input }) => {
+        const db = await getDb();
+        if (!db) throw new Error("Database unavailable");
+        let classroomId: number | undefined;
+        if (input.classroom) {
+          const room = await db.select().from(classrooms).where(eq(classrooms.roomCode, input.classroom)).limit(1);
+          classroomId = room[0]?.id;
+        }
+        const result = await db.insert(reports).values({
+          reporterUserId: ctx.user.id,
+          classroomId,
+          category: input.category,
+          description: input.description,
+          status: "open",
+        });
+        return { id: `R-${String(result[0].insertId).padStart(6, "0")}`, status: "open", ...input, message: "Report received for administrator review." };
+      }),
   }),
+
   admin: router({
-    overview: protectedProcedure.query(({ ctx }) => ({ user: ctx.user, versions: [{ label: "Spring 2026 master timetable", status: "Published", imported: "Feb 02, 2026", records: 1842 }, { label: "Spring 2026 draft import", status: "Validated", imported: "Feb 16, 2026", records: 1842 }], reports: [{ id: "R-1024", category: "occupancy", room: "N-204", status: "Open", created: "Today" }, { id: "R-1021", category: "location", room: "T-202", status: "Reviewing", created: "Yesterday" }] })),
+    overview: adminProcedure.query(async ({ ctx }) => {
+      const db = await getDb();
+      if (!db) throw new Error("Database unavailable");
+      const [versions, reportRows] = await Promise.all([
+        db.select().from(timetableVersions).orderBy(desc(timetableVersions.importedAt)),
+        db.select().from(reports).orderBy(desc(reports.createdAt)).limit(20),
+      ]);
+      return {
+        user: ctx.user,
+        versions: versions.map(version => ({
+          id: version.id,
+          label: version.label,
+          status: version.status.charAt(0).toUpperCase() + version.status.slice(1),
+          imported: version.importedAt.toISOString().slice(0, 10),
+          records: 0,
+          validationSummary: version.validationSummary,
+        })),
+        reports: reportRows.map(report => ({
+          id: `R-${String(report.id).padStart(6, "0")}`,
+          category: report.category,
+          classroomId: report.classroomId,
+          status: report.status.charAt(0).toUpperCase() + report.status.slice(1),
+          created: report.createdAt.toISOString().slice(0, 10),
+          description: report.description,
+        })),
+      };
+    }),
   }),
 });
 
